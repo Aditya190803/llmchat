@@ -15,6 +15,61 @@ import {
 
 const MAX_ALLOWED_CUSTOM_INSTRUCTIONS_LENGTH = 6000;
 
+const WEB_SENSITIVE =
+    /\b(latest|today|tonight|current(?:ly)?|news|price|priced|weather|forecast|score|stock|release|version|who won|when is|schedule|search|look up|right now|this week|this month|20(?:2[4-9]|[3-9]\d))\b/i;
+
+const LOCAL_TASK =
+    /^(?:please\s+)?(?:write|rewrite|edit|proofread|summarize|summarise|translate|explain|refactor|fix|debug|implement|convert|rephrase|shorten|expand|format|continue|calculate|solve|prove|draft|paraphrase)\b/i;
+
+const textOf = (message: { content?: unknown } | undefined): string => {
+    const content = message?.content;
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content
+        .map(part => {
+            if (typeof part === 'string') return part;
+            if (part && typeof part === 'object' && 'text' in part) {
+                const text = (part as { text?: unknown }).text;
+                return typeof text === 'string' ? text : '';
+            }
+            return '';
+        })
+        .join('\n');
+};
+
+const capText = (text: string, limit: number) => {
+    if (text.length <= limit) return text;
+    const head = Math.floor(limit * 0.65);
+    return `${text.slice(0, head)}\n…\n${text.slice(-(limit - head))}`;
+};
+
+/** Obvious local work skips the router call. Anything time-sensitive still goes through. */
+const obviouslyLocal = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (WEB_SENSITIVE.test(trimmed) || /https?:\/\/|www\./i.test(trimmed)) return false;
+    if (/^[\d\s+\-*/().,^%=x×÷]+$/i.test(trimmed)) return true;
+    if (/^(hi|hello|hey|thanks|thank you|ok|okay)\b[.!?]*$/i.test(trimmed)) return true;
+    if (trimmed.length <= 500 && LOCAL_TASK.test(trimmed)) return true;
+    if (/^```[\s\S]+```\s*$/.test(trimmed)) return true;
+    return false;
+};
+
+const briefSearchContext = (messages: any[]) => {
+    let lastUser = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === 'user') {
+            lastUser = i;
+            break;
+        }
+    }
+    const slice = lastUser === -1 ? messages.slice(-1) : messages.slice(Math.max(0, lastUser - 1));
+    return slice.map((message, index) => ({
+        role: message?.role,
+        content: capText(textOf(message), index === slice.length - 1 ? 4000 : 800),
+    }));
+};
+
 /**
  * One cheap call that answers: does this need the live web, and if so what
  * should we search for? The query is reused so the search step doesn't repeat
@@ -22,6 +77,13 @@ const MAX_ALLOWED_CUSTOM_INSTRUCTIONS_LENGTH = 6000;
  */
 const shouldSearchWeb = async (messages: any[]) => {
     try {
+        const latestUser = [...messages].reverse().find(message => message?.role === 'user');
+        if (obviouslyLocal(textOf(latestUser))) {
+            return { needsWeb: false as const };
+        }
+
+        const brief = briefSearchContext(messages);
+
         const decision = await generateObject({
             prompt: `Today is ${getHumanizedDate()}.
 
@@ -37,7 +99,7 @@ coding help, or writing and editing tasks that use only what the user provided.
 
 If searching, also give the search query you would run.`,
             model: ModelEnum.GATEWAY_FLASH,
-            messages,
+            messages: brief,
             schema: z.object({
                 needsWeb: z.boolean(),
                 query: z.string().optional(),

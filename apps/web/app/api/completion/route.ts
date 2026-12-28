@@ -48,14 +48,17 @@ export async function POST(request: NextRequest) {
             ? IMAGE_GENERATION_CREDIT_COST
             : getCreditCost(data.mode);
 
-        if (!(await canUseMode(session, data.mode))) {
+        const [allowed, quota] = await Promise.all([
+            canUseMode(session, data.mode),
+            userId ? getQuota(userId) : getVisitorQuota(visitorIp),
+        ]);
+
+        if (!allowed) {
             return new Response(
                 JSON.stringify({ error: 'This model is not available on your plan' }),
                 { status: 403, headers: { 'Content-Type': 'application/json' } }
             );
         }
-
-        const quota = userId ? await getQuota(userId) : await getVisitorQuota(visitorIp);
         if (!quota) {
             return new Response(JSON.stringify({ error: 'Account not found' }), {
                 status: 401,

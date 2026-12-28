@@ -177,7 +177,7 @@ const throttle = <T extends (...args: any[]) => any>(
 };
 
 // Add batch update functionality
-const DB_UPDATE_THROTTLE = 1000; // 1 second between updates for the same item
+const DB_UPDATE_THROTTLE = 2500; // At most one streaming write per item every 2.5s
 const BATCH_PROCESS_INTERVAL = 500; // Process batches every 500ms
 
 // Track the last time each item was updated
@@ -450,6 +450,77 @@ const notifyWorker = (type: string, data: any) => {
 
 // Create a debounced version of the notification function
 const debouncedNotify = debounce(notifyWorker, 300);
+
+type ThreadPartition = {
+    signature: string;
+    previous: ThreadItem[];
+    current: ThreadItem | null;
+};
+
+// Reuse the sorted previous-message list while the newest item streams.
+// Immer keeps untouched items referentially stable, so a token does not resort.
+const threadPartitionCache = new Map<string, ThreadPartition>();
+let lastPartitionItems: ThreadItem[] | null = null;
+let lastPartitionThreadId: string | null = null;
+let lastPartition: ThreadPartition | null = null;
+
+const createdAtTime = (item: ThreadItem) =>
+    item.createdAt instanceof Date ? item.createdAt.getTime() : new Date(item.createdAt).getTime();
+
+const partitionThreadItems = (items: ThreadItem[], threadId: string | null | undefined) => {
+    const key = threadId || '';
+    if (lastPartition && lastPartitionItems === items && lastPartitionThreadId === key) {
+        return lastPartition;
+    }
+
+    let current: ThreadItem | null = null;
+    let currentTime = -Infinity;
+    const rest: ThreadItem[] = [];
+    let signature = '';
+
+    for (const item of items) {
+        if (item.threadId !== threadId) continue;
+        const time = createdAtTime(item);
+        signature += item.id;
+        signature += ':';
+        signature += time;
+        signature += '|';
+        if (!current || time >= currentTime) {
+            if (current) rest.push(current);
+            current = item;
+            currentTime = time;
+        } else {
+            rest.push(item);
+        }
+    }
+
+    const cached = threadPartitionCache.get(key);
+    if (
+        cached &&
+        cached.signature === signature &&
+        cached.current?.id === current?.id &&
+        cached.previous.length === rest.length
+    ) {
+        const seen = new Set(cached.previous);
+        const sameRefs = rest.every(item => seen.has(item));
+        if (sameRefs) {
+            const stable = { ...cached, current };
+            lastPartitionItems = items;
+            lastPartitionThreadId = key;
+            lastPartition = stable;
+            return stable;
+        }
+    }
+
+    const previous =
+        rest.length > 1 ? rest.sort((a, b) => createdAtTime(a) - createdAtTime(b)) : rest;
+    const partition = { signature, previous, current };
+    threadPartitionCache.set(key, partition);
+    lastPartitionItems = items;
+    lastPartitionThreadId = key;
+    lastPartition = partition;
+    return partition;
+};
 
 export const useChatStore = create(
     immer<State & Actions>((set, get) => ({
@@ -806,37 +877,49 @@ export const useChatStore = create(
                     }
                 });
 
-                // // Determine if this is a critical update that should bypass throttling
-                // const isCriticalUpdate =
-                //     !existingItem || // New items
-                //     threadItem.status === 'COMPLETED' || // Final updates
-                //     threadItem.status === 'ERROR' || // Error states
-                //     threadItem.status === 'ABORTED' || // Aborted states
-                //     threadItem.error !== undefined; // Any error information
+                const now = Date.now();
+                const recordedAt = lastItemUpdateTime[threadItem.id];
+                const elapsed = recordedAt === undefined ? 0 : now - recordedAt;
+                const statusJustQueued =
+                    threadItem.status === 'QUEUED' && existingItem?.status !== 'QUEUED';
+                const isTerminal =
+                    threadItem.status === 'COMPLETED' ||
+                    threadItem.status === 'ERROR' ||
+                    threadItem.status === 'ABORTED';
+                const errorChanged =
+                    threadItem.error !== undefined && threadItem.error !== existingItem?.error;
+                // QUEUED that is already the current status is a streaming tick, not a create.
+                const isCriticalUpdate =
+                    !existingItem || isTerminal || statusJustQueued || errorChanged;
+                const throttleDue = recordedAt !== undefined && elapsed >= DB_UPDATE_THROTTLE;
+                // Explicit false opts into the streaming throttle. Other callers omit the flag.
+                const shouldPersist =
+                    threadItem.persistToDB !== false || isCriticalUpdate || throttleDue;
 
-                // // Always persist final updates - this fixes the issue with missing updates at stream completion
-                // if (
-                //     threadItem.persistToDB === true ||
-                //     isCriticalUpdate ||
-                //     timeSinceLastUpdate > DB_UPDATE_THROTTLE
-                // ) {
-                //     // For critical updates or if enough time has passed, queue for immediate update
-                //     queueThreadItemForUpdate(updatedItem);
+                if (shouldPersist) {
+                    if (isCriticalUpdate || threadItem.persistToDB === true) {
+                        batchUpdateQueue.items.set(updatedItem.id, updatedItem);
+                        if (batchUpdateQueue.timeoutId) {
+                            clearTimeout(batchUpdateQueue.timeoutId);
+                            batchUpdateQueue.timeoutId = null;
+                        }
+                        await processBatchUpdate();
+                    } else {
+                        queueThreadItemForUpdate(updatedItem);
+                    }
+                    lastItemUpdateTime[threadItem.id] = now;
+                } else if (recordedAt === undefined) {
+                    lastItemUpdateTime[threadItem.id] = now;
+                }
 
-                queueThreadItemForUpdate(updatedItem);
-
-                // Notify other tabs about the update
-                debouncedNotify('thread-item-update', {
-                    threadId,
-                    id: threadItem.id,
-                });
-
-                // if (isCriticalUpdate) {
-                //     lastItemUpdateTime[threadItem.id] = now;
-                // }
-                // }
-                // Non-critical updates that are too soon after the last update
-                // won't be persisted yet, but will be in the UI state
+                // A thread-item-update makes other tabs reload the whole thread.
+                // Streaming tokens stay in this tab; create and terminal states cross over.
+                if (!existingItem || isTerminal || statusJustQueued || errorChanged) {
+                    debouncedNotify('thread-item-update', {
+                        threadId,
+                        id: threadItem.id,
+                    });
+                }
             } catch (error) {
                 console.error('Error in updateThreadItem:', error);
 
@@ -926,30 +1009,12 @@ export const useChatStore = create(
         },
 
         getPreviousThreadItems: threadId => {
-            const state = get();
-
-            const allThreadItems = state.threadItems
-                .filter(item => item.threadId === threadId)
-                .sort((a, b) => {
-                    return a.createdAt.getTime() - b.createdAt.getTime();
-                });
-
-            if (allThreadItems.length > 1) {
-                return allThreadItems.slice(0, -1);
-            }
-
-            return [];
+            return partitionThreadItems(get().threadItems, threadId).previous;
         },
 
         getCurrentThreadItem: () => {
             const state = get();
-
-            const allThreadItems = state.threadItems
-                .filter(item => item.threadId === state.currentThreadId)
-                .sort((a, b) => {
-                    return a.createdAt.getTime() - b.createdAt.getTime();
-                });
-            return allThreadItems[allThreadItems.length - 1] || null;
+            return partitionThreadItems(state.threadItems, state.currentThreadId).current;
         },
 
         getCurrentThread: () => {

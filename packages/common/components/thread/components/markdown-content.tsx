@@ -1,16 +1,13 @@
-import {
-    ErrorBoundary,
-    ErrorPlaceholder,
-    mdxComponents,
-    useMdxChunker,
-} from '@repo/common/components';
+import { isValidUrl } from '@repo/shared/utils';
 import { cn } from '@repo/ui';
-import { MDXRemote } from 'next-mdx-remote';
-import { MDXRemoteSerializeResult } from 'next-mdx-remote/rsc';
-import { serialize } from 'next-mdx-remote/serialize';
-import { memo, Suspense, useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { memo, useContext, useMemo, type ReactNode } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { CodeBlock } from '../../code-block/code-block';
+import { ErrorBoundary } from '../../error-boundary';
+import { ErrorPlaceholder } from '../../error-placeholder';
+import { LinkPreviewPopover } from '../../link-preview';
+import { CitationProviderContext } from '../citation-provider';
 
 export const markdownStyles = {
     'animate-fade-in prose prose-sm min-w-full': true,
@@ -56,12 +53,6 @@ type MarkdownContentProps = {
     isLast?: boolean;
 };
 
-type NestedChunk = {
-    id: string;
-    content: string;
-    children: NestedChunk[];
-};
-
 export const removeIncompleteTags = (content: string) => {
     // A simpler approach that handles most cases:
     // 1. If the last < doesn't have a matching >, remove from that point onward
@@ -86,6 +77,12 @@ const selfCloseVoidTags = (content: string) =>
         )
         .join('');
 
+const mapOutsideCode = (content: string, transform: (part: string) => string) =>
+    content
+        .split(/(```[\s\S]*?```|`[^`\n]*`)/g)
+        .map((part, index) => (index % 2 ? part : transform(part)))
+        .join('');
+
 // New function to normalize content before serialization
 export const normalizeContent = (content: string) => {
     // Only fix escaped newlines when the text has almost no real line breaks
@@ -96,143 +93,143 @@ export const normalizeContent = (content: string) => {
     return selfCloseVoidTags(unescaped);
 };
 
-function parseCitationsWithSourceTags(markdown: string): string {
-    // Basic single citation regex
-    const citationRegex = /\[(\d+)\]/g;
-    let result = markdown;
-
-    // Replace each citation with the wrapped version
-    result = result.replace(citationRegex, (match, p1) => {
-        return `<Source>${p1}</Source>`;
-    });
-
-    // This regex and replacement logic needs to be fixed
-    const multipleCitationsRegex = /\[(\d+(?:,\s*\d+)+)\]/g;
-    result = result.replace(multipleCitationsRegex, match => {
-        // Extract all numbers from the citation
+function linkifyCitations(markdown: string): string {
+    const withGroups = markdown.replace(/\[(\d+(?:,\s*\d+)+)\](?!\()/g, match => {
         const numbers = match.match(/\d+/g) || [];
-        // Create Source tags for each number
-        return numbers.map(num => `<Source>${num}</Source>`).join(' ');
+        return numbers.map(num => `[${num}](#cite-${num})`).join(' ');
     });
-
-    return result;
+    return withGroups.replace(/\[(\d+)\](?!\()/g, '[$1](#cite-$1)');
 }
 
-export const MarkdownContent = memo(
-    ({ content, className, isCompleted, isLast }: MarkdownContentProps) => {
-        const [previousContent, setPreviousContent] = useState<string[]>([]);
-        const [currentContent, setCurrentContent] = useState<string>('');
-        const { chunkMdx } = useMdxChunker();
+function CitationMark({ index }: { index: string }) {
+    const { getSourceByIndex } = useContext(CitationProviderContext);
+    const source = getSourceByIndex(parseInt(index, 10));
+    const url = source?.link;
 
-        useEffect(() => {
-            if (!content) return;
-
-            (async () => {
-                try {
-                    const normalizedContent = normalizeContent(content);
-                    const contentWithCitations = parseCitationsWithSourceTags(normalizedContent);
-
-                    if (isCompleted) {
-                        setPreviousContent([]);
-                        setCurrentContent(contentWithCitations);
-                    } else {
-                        const { chunks } = await chunkMdx(contentWithCitations);
-
-                        if (chunks.length > 0) {
-                            if (chunks.length > 1) {
-                                setPreviousContent(chunks.slice(0, -1));
-                            } else {
-                                setPreviousContent([]);
-                            }
-                            setCurrentContent(chunks[chunks.length - 1] || '');
-                        }
-                    }
-                } catch (error) {
-                    console.error('Error processing MDX chunks:', error);
-                }
-            })();
-        }, [content, isCompleted]);
-
-        if (isCompleted && !isLast) {
-            return (
-                <div className={cn('', markdownStyles, className)}>
-                    <ErrorBoundary fallback={<ErrorPlaceholder />}>
-                        <MemoizedMdxChunk chunk={currentContent} />
-                    </ErrorBoundary>
-                </div>
-            );
-        }
-
-        return (
-            <div className={cn('', markdownStyles, className)}>
-                {previousContent.length > 0 &&
-                    previousContent.map((chunk, index) => (
-                        <ErrorBoundary fallback={<ErrorPlaceholder />} key={`prev-${index}`}>
-                            <MemoizedMdxChunk chunk={chunk} />
-                        </ErrorBoundary>
-                    ))}
-                {currentContent && (
-                    <ErrorBoundary fallback={<ErrorPlaceholder />} key="current-chunk">
-                        <MemoizedMdxChunk chunk={currentContent} />
-                    </ErrorBoundary>
-                )}
-            </div>
-        );
-    }
-);
-
-MarkdownContent.displayName = 'MarkdownContent';
-
-export const MemoizedMdxChunk = memo(({ chunk }: { chunk: string }) => {
-    const [mdx, setMdx] = useState<MDXRemoteSerializeResult | null>(null);
-    const [failed, setFailed] = useState(false);
-
-    useEffect(() => {
-        if (!chunk) return;
-
-        let isMounted = true;
-
-        (async () => {
-            try {
-                const serialized = await serialize(chunk, {
-                    mdxOptions: {
-                        remarkPlugins: [remarkGfm],
-                        // rehypePlugins: [rehypeSanitize],
-                    },
-                });
-
-                if (isMounted) {
-                    setMdx(serialized);
-                    setFailed(false);
-                }
-            } catch (error) {
-                // Not valid MDX (stray JSX-like text): render as plain markdown
-                // instead of dropping the content.
-                console.warn('MDX compile failed, rendering as markdown:', error);
-                if (isMounted) setFailed(true);
-            }
-        })();
-
-        return () => {
-            isMounted = false;
-        };
-    }, [chunk]);
-
-    if (failed) {
-        return <ReactMarkdown remarkPlugins={[remarkGfm]}>{chunk}</ReactMarkdown>;
-    }
-
-    if (!mdx) {
+    if (!url || !isValidUrl(url)) {
         return null;
     }
 
     return (
-        <ErrorBoundary fallback={<ErrorPlaceholder />}>
-            <Suspense fallback={<div>Loading...</div>}>
-                <MDXRemote {...mdx} components={mdxComponents} />
-            </Suspense>
-        </ErrorBoundary>
+        <LinkPreviewPopover source={source}>
+            <div className="bg-quaternary text-quaternary-foreground/50 hover:bg-brand group mx-0.5 inline-flex size-3.5 flex-row items-center justify-center gap-1 rounded-sm text-[10px] font-medium hover:text-white">
+                {source?.index}
+            </div>
+        </LinkPreviewPopover>
+    );
+}
+
+function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+    const citation = href?.match(/^#cite-(\d+)$/);
+    if (citation) {
+        return <CitationMark index={citation[1]} />;
+    }
+
+    return <a href={href}>{children}</a>;
+}
+
+function MarkdownCode({
+    inline,
+    className,
+    children,
+}: {
+    inline?: boolean;
+    className?: string;
+    children?: ReactNode;
+}) {
+    const text = String(children)
+        .replace(/\n$/, '')
+        .replace(/<FadeEffect \/>$/, '');
+    const lang = /language-([\w-]+)/.exec(className || '')?.[1];
+    if (inline || (!lang && !text.includes('\n'))) {
+        return (
+            <code className="border-brand/20 !bg-brand/10 text-brand rounded-md border px-1.5 py-0.5 font-mono text-sm">
+                {text}
+            </code>
+        );
+    }
+    return <CodeBlock code={text} lang={lang || 'plaintext'} />;
+}
+
+const markdownComponents: Components = {
+    a: MarkdownLink,
+    code: MarkdownCode,
+    pre: ({ children }) => <>{children}</>,
+};
+
+// Closed blocks stay mounted. Only the trailing block changes while text streams.
+function splitStreamingBlocks(content: string): string[] {
+    if (!content) return [];
+
+    const lines = content.split('\n');
+    const blocks: string[] = [];
+    let current: string[] = [];
+    let inFence = false;
+
+    const flush = () => {
+        const text = current.join('\n');
+        if (text.trim()) blocks.push(text);
+        current = [];
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^```/.test(line.trim())) {
+            inFence = !inFence;
+            current.push(line);
+            if (!inFence) flush();
+            continue;
+        }
+        if (!inFence && line.trim() === '' && current.length) {
+            let next = i + 1;
+            while (next < lines.length && lines[next].trim() === '') next++;
+            const nextLine = lines[next] ?? '';
+            const prevLine = current[current.length - 1] ?? '';
+            const continuesStructure = (value: string) =>
+                /^\s*(?:[-*+]|\d+\.)\s/.test(value) || /^\s*>/.test(value) || /^\s*\|/.test(value);
+            if (!continuesStructure(prevLine) && !continuesStructure(nextLine)) {
+                flush();
+                continue;
+            }
+        }
+        current.push(line);
+    }
+
+    if (current.length) {
+        const tail = current.join('\n');
+        if (tail.trim()) blocks.push(tail);
+    }
+    return blocks;
+}
+
+const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string }) {
+    return (
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+            {content}
+        </ReactMarkdown>
     );
 });
 
-MemoizedMdxChunk.displayName = 'MemoizedMdxChunk';
+MarkdownBlock.displayName = 'MarkdownBlock';
+
+export const MarkdownContent = memo(({ content, className, isCompleted }: MarkdownContentProps) => {
+    const blocks = useMemo(() => {
+        if (!content) return [];
+        const normalized = normalizeContent(content);
+        const safe = isCompleted ? normalized : removeIncompleteTags(normalized);
+        const withCitations = mapOutsideCode(safe, linkifyCitations);
+        return splitStreamingBlocks(withCitations);
+    }, [content, isCompleted]);
+
+    return (
+        <div className={cn('', markdownStyles, className)}>
+            {blocks.map((block, index) => (
+                <ErrorBoundary fallback={<ErrorPlaceholder />} key={`md-${index}`}>
+                    <MarkdownBlock content={block} />
+                </ErrorBoundary>
+            ))}
+        </div>
+    );
+});
+
+MarkdownContent.displayName = 'MarkdownContent';

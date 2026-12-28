@@ -5,6 +5,7 @@ import { PAGES_AUTO_INSTRUCTION } from '../pages-prompt';
 import { WorkflowContextSchema, WorkflowEventSchema } from '../flow';
 import { readWebPagesWithTimeout, TReaderResult } from '../reader';
 import {
+    ChunkBuffer,
     generateObject,
     generateText,
     getHumanizedDate,
@@ -270,17 +271,28 @@ export const quickSearchTask = createTask<WorkflowEventSchema, WorkflowContextSc
                 status: 'PENDING',
             });
 
-            const response = await generateText({
-                model,
-                messages: [...messages],
-                prompt,
-                onChunk: chunk => {
+            const chunkBuffer = new ChunkBuffer({
+                threshold: 150,
+                breakOn: ['\n\n', '.', '!', '?'],
+                onFlush: (text: string) => {
                     updateAnswer({
-                        text: chunk,
+                        text,
                         status: 'PENDING',
                     });
                 },
             });
+
+            const response = await generateText({
+                model,
+                messages: [...messages],
+                prompt,
+                signal,
+                onChunk: chunk => {
+                    chunkBuffer.add(chunk);
+                },
+            });
+
+            chunkBuffer.end();
 
             updateAnswer({
                 text: '',
