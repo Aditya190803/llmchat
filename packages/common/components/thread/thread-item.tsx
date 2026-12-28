@@ -36,8 +36,21 @@ export const ThreadItem = memo(
         );
         const setCurrentSources = useChatStore(state => state.setCurrentSources);
         const messageRef = useRef<HTMLDivElement>(null);
+        const sourcesRef = useRef<string[]>([]);
 
         const { ref: inViewRef, inView } = useInView({});
+
+        const sources = useMemo(() => {
+            return (
+                Object.values(threadItem.steps || {})
+                    ?.filter(
+                        step =>
+                            step.steps && 'read' in step?.steps && !!step.steps?.read?.data?.length
+                    )
+                    .flatMap(step => step.steps?.read?.data?.map((result: any) => result.link))
+                    .filter((link): link is string => link !== undefined) || []
+            );
+        }, [threadItem.steps]);
 
         useEffect(() => {
             if (inView && threadItem.id) {
@@ -46,16 +59,16 @@ export const ThreadItem = memo(
         }, [inView, threadItem.id]);
 
         useEffect(() => {
-            const sources =
-                Object.values(threadItem.steps || {})
-                    ?.filter(
-                        step =>
-                            step.steps && 'read' in step?.steps && !!step.steps?.read?.data?.length
-                    )
-                    .flatMap(step => step.steps?.read?.data?.map((result: any) => result.link))
-                    .filter((link): link is string => link !== undefined) || [];
-            return setCurrentSources(sources);
-        }, [threadItem]);
+            const prev = sourcesRef.current;
+            if (
+                prev.length === sources.length &&
+                prev.every((link, index) => link === sources[index])
+            ) {
+                return;
+            }
+            sourcesRef.current = sources;
+            setCurrentSources(sources);
+        }, [sources, setCurrentSources]);
 
         const hasAnswer = useMemo(() => {
             return (
@@ -229,9 +242,11 @@ export const ThreadItem = memo(
             </CitationProvider>
         );
     },
-    (prevProps, nextProps) => {
-        return JSON.stringify(prevProps.threadItem) === JSON.stringify(nextProps.threadItem);
-    }
+    (prevProps, nextProps) =>
+        prevProps.threadItem === nextProps.threadItem &&
+        prevProps.isGenerating === nextProps.isGenerating &&
+        prevProps.isLast === nextProps.isLast &&
+        prevProps.isAnimated === nextProps.isAnimated
 );
 
 ThreadItem.displayName = 'ThreadItem';

@@ -16,7 +16,7 @@ const ChatSessionPage = ({ params }: { params: Promise<{ threadId: string }> }) 
     });
     const switchThread = useChatStore(state => state.switchThread);
     const getThread = useChatStore(state => state.getThread);
-    const threadItems = useChatStore(state => state.threadItems);
+    const hasThreadItems = useChatStore(state => state.threadItems.length > 0);
 
     const containerRef = useRef<HTMLDivElement | null>(null);
     const setRefs = useCallback(
@@ -57,7 +57,7 @@ const ChatSessionPage = ({ params }: { params: Promise<{ threadId: string }> }) 
     // after the first paint, so hold the bottom briefly while the height grows.
     const jumpedTo = useRef<string | null>(null);
     useEffect(() => {
-        if (!threadId || !threadItems.length || jumpedTo.current === threadId) return;
+        if (!threadId || !hasThreadItems || jumpedTo.current === threadId) return;
         jumpedTo.current = threadId;
         let frame = 0;
         const stopAt = Date.now() + 1200;
@@ -68,7 +68,7 @@ const ChatSessionPage = ({ params }: { params: Promise<{ threadId: string }> }) 
         };
         frame = requestAnimationFrame(pin);
         return () => cancelAnimationFrame(frame);
-    }, [threadId, threadItems.length]);
+    }, [threadId, hasThreadItems]);
 
     return (
         <div

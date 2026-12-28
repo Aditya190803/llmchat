@@ -464,9 +464,10 @@ export const getSERPResults = async (
     return duckDuckGoSearch(queries);
 };
 
-export const getWebPageContent = async (url: string) => {
+export const getWebPageContent = async (url: string, signal?: AbortSignal) => {
     try {
-        const result = await readURL(url);
+        if (signal?.aborted) return '';
+        const result = await readURL(url, signal);
         const title = result?.title ? `# ${result.title}\n\n` : '';
         const description = result?.description
             ? `${result.description}\n\n ${result.markdown}\n\n`
@@ -497,7 +498,21 @@ const processContent = (content: string, maxLength: number = 10000): string => {
     return result.trim();
 };
 
-const fetchWithJina = async (url: string): Promise<TReaderResult> => {
+/** Tie `controller` to `signal` with one function so the listener can be removed. */
+const followAbort = (controller: AbortController, signal?: AbortSignal) => {
+    if (!signal) return () => {};
+    const onAbort = () => {
+        if (!controller.signal.aborted) controller.abort();
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort);
+    return () => signal.removeEventListener('abort', onAbort);
+};
+
+const fetchWithJina = async (url: string, signal?: AbortSignal): Promise<TReaderResult> => {
+    const combined = new AbortController();
+    const stopCaller = followAbort(combined, signal);
+    const stopTimeout = followAbort(combined, AbortSignal.timeout(15000));
     try {
         const response = await fetch(`https://r.jina.ai/${url}`, {
             method: 'GET',
@@ -512,7 +527,7 @@ const fetchWithJina = async (url: string): Promise<TReaderResult> => {
                 'X-Robots-Txt': 'JinaReader',
                 // 'X-With-Links-Summary': 'true',
             },
-            signal: AbortSignal.timeout(15000),
+            signal: combined.signal,
         });
 
         if (!response.ok) {
@@ -538,13 +553,17 @@ const fetchWithJina = async (url: string): Promise<TReaderResult> => {
             success: false,
             error: error instanceof Error ? error.message : 'Unknown error',
         };
+    } finally {
+        stopCaller();
+        stopTimeout();
     }
 };
 
-export const readURL = async (url: string): Promise<TReaderResult> => {
+export const readURL = async (url: string, signal?: AbortSignal): Promise<TReaderResult> => {
     try {
+        if (signal?.aborted) return { success: false, error: 'Aborted' };
         if (process.env.JINA_API_KEY) {
-            return await fetchWithJina(url);
+            return await fetchWithJina(url, signal);
         } else {
             console.log('No Jina API key found');
         }
@@ -564,9 +583,8 @@ export const processWebPages = async (
     const processedResults: Array<{ title: string; link: string; content: string }> = [];
     const timeoutSignal = AbortSignal.timeout(options.timeout);
     const combinedSignal = new AbortController();
-
-    signal?.addEventListener('abort', () => combinedSignal.abort());
-    timeoutSignal.addEventListener('abort', () => combinedSignal.abort());
+    const stopParent = followAbort(combinedSignal, signal);
+    const stopTimeout = followAbort(combinedSignal, timeoutSignal);
 
     try {
         const startTime = Date.now();
@@ -578,7 +596,7 @@ export const processWebPages = async (
 
             const batch = results.slice(i, i + options.batchSize);
             const batchPromises = batch.map(result =>
-                getWebPageContent(result.link)
+                getWebPageContent(result.link, combinedSignal.signal)
                     .then(content => ({
                         title: result.title,
                         link: result.link,
@@ -597,9 +615,8 @@ export const processWebPages = async (
         console.error('Error in processWebPages:', error);
         return processedResults.slice(0, options.maxPages);
     } finally {
-        // Clean up event listeners to prevent memory leaks
-        signal?.removeEventListener('abort', () => combinedSignal.abort());
-        timeoutSignal.removeEventListener('abort', () => combinedSignal.abort());
+        stopParent();
+        stopTimeout();
     }
 };
 

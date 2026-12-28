@@ -37,9 +37,13 @@ export type TReaderResult = {
 
 const MIN_CONTENT_LENGTH = 500;
 
-const readURL = async (url: string, minLength = MIN_CONTENT_LENGTH): Promise<TReaderResult> => {
+const readURL = async (
+    url: string,
+    minLength = MIN_CONTENT_LENGTH,
+    signal?: AbortSignal
+): Promise<TReaderResult> => {
     try {
-        const response = await fetch(url);
+        const response = await fetch(url, { signal });
         const html = await response.text();
         const cleanedHtml = cleanHtml(html);
 
@@ -121,7 +125,7 @@ export const readWebPagesWithTimeout = async (
             if (fetched?.success && (fetched.markdown?.length || 0) >= minLength) {
                 return Promise.resolve(fetched);
             }
-            return readURL(url, minLength).catch(error => {
+            return readURL(url, minLength, timeoutController.signal).catch(error => {
                 console.error(`Error reading ${url}:`, error);
                 return fetched?.success ? fetched : { success: false };
             });

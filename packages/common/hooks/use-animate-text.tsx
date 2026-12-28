@@ -1,19 +1,25 @@
-import { animate, useMotionValue } from 'framer-motion';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 let delimiter = ' ';
+const COMMIT_MS = 50;
+const CATCH_UP_TICKS = 60;
+
 export function useAnimatedText(text: string, shouldAnimate = true) {
-    let animatedCursor = useMotionValue(0);
-    let [cursor, setCursor] = useState(0);
-    let [prevText, setPrevText] = useState(text);
-    let [isSameText, setIsSameText] = useState(true);
-    let [isAnimationComplete, setIsAnimationComplete] = useState(!shouldAnimate);
+    const [cursor, setCursor] = useState(0);
+    const [isAnimationComplete, setIsAnimationComplete] = useState(!shouldAnimate);
+    const cursorRef = useRef(0);
+    const textRef = useRef(text);
+    const prevTextRef = useRef(text);
+    const completeRef = useRef(!shouldAnimate);
 
-    if (prevText !== text) {
-        setPrevText(text);
-        setIsSameText(text.startsWith(prevText));
+    textRef.current = text;
 
-        if (!text.startsWith(prevText)) {
+    if (prevTextRef.current !== text) {
+        const previous = prevTextRef.current;
+        prevTextRef.current = text;
+        if (shouldAnimate && !text.startsWith(previous)) {
+            cursorRef.current = 0;
+            completeRef.current = false;
             setCursor(0);
             setIsAnimationComplete(false);
         }
@@ -21,31 +27,50 @@ export function useAnimatedText(text: string, shouldAnimate = true) {
 
     useEffect(() => {
         if (!shouldAnimate) {
+            const wordCount = textRef.current.split(delimiter).length;
+            cursorRef.current = wordCount;
+            completeRef.current = true;
+            setCursor(wordCount);
             setIsAnimationComplete(true);
             return;
         }
 
-        if (!isSameText) {
-            animatedCursor.jump(0);
-            setIsAnimationComplete(false);
-        }
+        let timer = 0;
+        let stopped = false;
 
-        const wordCount = text.split(delimiter).length;
+        const tick = () => {
+            if (stopped) return;
+            const words = textRef.current.split(delimiter);
+            const target = words.length;
+            const current = cursorRef.current;
 
-        let controls = animate(animatedCursor, wordCount, {
-            duration: 3,
-            ease: 'easeOut',
-            onUpdate(latest) {
-                setCursor(Math.floor(latest));
-            },
-            onComplete() {
-                setCursor(wordCount); // Ensure cursor is at max
-                setIsAnimationComplete(true);
-            },
-        });
+            if (current >= target) {
+                if (!completeRef.current) {
+                    completeRef.current = true;
+                    setCursor(target);
+                    setIsAnimationComplete(true);
+                }
+                timer = window.setTimeout(tick, COMMIT_MS);
+                return;
+            }
 
-        return () => controls.stop();
-    }, [animatedCursor, isSameText, text, shouldAnimate]);
+            const remaining = target - current;
+            const step = Math.max(1, Math.ceil(remaining / CATCH_UP_TICKS));
+            const next = Math.min(target, current + step);
+            cursorRef.current = next;
+            const done = next >= target;
+            completeRef.current = done;
+            setCursor(next);
+            setIsAnimationComplete(done);
+            timer = window.setTimeout(tick, COMMIT_MS);
+        };
+
+        timer = window.setTimeout(tick, COMMIT_MS);
+        return () => {
+            stopped = true;
+            window.clearTimeout(timer);
+        };
+    }, [shouldAnimate]);
 
     if (!shouldAnimate) {
         return { text, isAnimationComplete: true };

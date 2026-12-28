@@ -112,7 +112,7 @@ export const AgentProvider = ({ children }: { children: ReactNode }) => {
             };
 
             threadItemMap.set(threadItemId, updatedItem);
-            updateThreadItem(threadId, { ...updatedItem, persistToDB: true });
+            updateThreadItem(threadId, { ...updatedItem, persistToDB: shouldPersistToDB });
         },
         [threadItemMap, updateThreadItem]
     );
@@ -170,7 +170,7 @@ export const AgentProvider = ({ children }: { children: ReactNode }) => {
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder();
                 let lastDbUpdate = Date.now();
-                const DB_UPDATE_INTERVAL = 1000;
+                const DB_UPDATE_INTERVAL = 2500;
                 let eventCount = 0;
                 const streamStartTime = performance.now();
 
@@ -202,7 +202,19 @@ export const AgentProvider = ({ children }: { children: ReactNode }) => {
                                         data?.threadId &&
                                         data?.threadItemId
                                     ) {
+                                        const statusValue =
+                                            currentEvent === 'status' ? data?.status : undefined;
+                                        const answerDone =
+                                            currentEvent === 'answer' &&
+                                            data?.answer?.status === 'COMPLETED';
+                                        const terminalStatus =
+                                            statusValue === 'QUEUED' ||
+                                            statusValue === 'COMPLETED' ||
+                                            statusValue === 'ERROR' ||
+                                            statusValue === 'ABORTED';
                                         const shouldPersistToDB =
+                                            answerDone ||
+                                            terminalStatus ||
                                             Date.now() - lastDbUpdate >= DB_UPDATE_INTERVAL;
                                         handleThreadItemUpdate(
                                             data.threadId,
